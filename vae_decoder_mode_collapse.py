@@ -36,7 +36,8 @@ WORK_DIR.mkdir(parents=True, exist_ok=True)
 DEVICE = "cpu"
 DTYPE  = torch.float32
 BATCH_SIZE = 1          # RAM constraint: 1 image at a time
-VAE_IMAGE_SIZE = 512    # SD-VAE expects 512×512
+VAE_IMAGE_SIZE = 512
+DINO_IMAGE_SIZE = 518    # SD-VAE expects 512×512
 
 # COCO val2017 has ~4952 images; we'll sample N from known URLs
 N_IMAGES = 50           # small test; increase to 100-200 for full run
@@ -63,6 +64,15 @@ def download_coco_image(url, timeout=10):
 def preprocess_image(img):
     """Resize to VAE input size and normalise."""
     img = img.resize((VAE_IMAGE_SIZE, VAE_IMAGE_SIZE), Image.LANCZOS)
+    arr = np.array(img).astype(np.float32) / 255.0
+    # HWC → CHW
+    arr = np.transpose(arr, (2, 0, 1))
+    return torch.from_numpy(arr).unsqueeze(0)
+
+
+def preprocess_dino(img):
+    """Resize to DINOv2 input size (518x518) and normalise."""
+    img = img.resize((DINO_IMAGE_SIZE, DINO_IMAGE_SIZE), Image.LANCZOS)
     arr = np.array(img).astype(np.float32) / 255.0
     # HWC → CHW
     arr = np.transpose(arr, (2, 0, 1))
@@ -197,9 +207,9 @@ class ModelCache:
     
     def clip(self):
         if self._clip is None:
-            print("[ModelCache] Loading CLIP (ViT-S/14)...", file=sys.stderr)
+            print("[ModelCache] Loading CLIP (ViT-B-16)...", file=sys.stderr)
             self._clip, _, self._clip_preprocess = open_clip.create_model_and_transforms(
-                "ViT-S/14", pretrained="openai"
+                "ViT-B-16", pretrained="openai"
             )
             self._clip = self._clip.to(DEVICE)
             self._clip.eval()
@@ -288,8 +298,9 @@ def run_experiment(n_images=N_IMAGES):
         # ── Pre-VAE features ──────────────────────────────────────────
         img_tensor = preprocess_image(pil_img)  # (1, 3, 512, 512) in [0,1]
         
-        # DINOv2 features (reference)
-        ref_dino = extract_dino_features(dino_model, img_tensor)  # (1, 384)
+        # DINOv2 features (reference) - needs 518x518
+        ref_dino_input = preprocess_dino(pil_img)
+        ref_dino = extract_dino_features(dino_model, ref_dino_input)  # (1, 384)
         
         # CLIP features with real caption and random texts
         text_context = [caption] + random_texts
@@ -301,14 +312,21 @@ def run_experiment(n_images=N_IMAGES):
         
         # ── VAE roundtrip ─────────────────────────────────────────────
         with torch.no_grad():
-            latents = vae_model.encode(img_tensor.to(DTYPE))
-            recon_tensor = vae_model.decode(latents)
+            # VAE encode returns AutoencoderKLOutput; extract latent sample
+            latent_output = vae_model.encode(img_tensor.to(DTYPE))
+            latents = latent_output.latent_dist.sample()
+            # SD-VAE latent scaling factor
+            latents = latents * 0.18215
+            recon_tensor = vae_model.decode(latents).sample
         
         # Clip to valid range
         recon_tensor = recon_tensor.clamp(0.0, 1.0)
         
         # ── Post-VAE features ─────────────────────────────────────────
-        post_dino = extract_dino_features(dino_model, recon_tensor)
+        # Resize recon from 512 to 518 for DINOv2
+        recon_pil = Image.fromarray((recon_tensor.squeeze(0).permute(1,2,0).numpy() * 255).astype(np.uint8))
+        post_dino_input = preprocess_dino(recon_pil)
+        post_dino = extract_dino_features(dino_model, post_dino_input)
         post_clip_img, post_clip_texts = extract_clip_features(
             clip_model, clip_preprocess, recon_tensor, text_context
         )
